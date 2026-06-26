@@ -6,6 +6,7 @@ from datetime import timedelta
 
 import frappe
 from frappe import _, bold, json, msgprint
+from frappe.query_builder.functions import Sum
 from frappe.utils import add_to_date, cint, cstr, flt, now
 from frappe.utils.data import DateTimeLikeObject
 
@@ -1014,6 +1015,81 @@ class StockReconciliation(StockController):
 			d.quantity_difference = flt(d.qty) - flt(d.current_qty)
 			d.amount_difference = flt(d.amount) - flt(d.current_amount)
 
+	def recalculate_difference_amount_from_ledger(self):
+		"""Sync the displayed current qty/rate and difference amount with the (reposted) ledger.
+
+		Submitted reconciliations freeze ``difference_amount`` and the per-row current values at
+		submit time, but reposting/backdated transactions recompute the reconciliation's Stock Ledger
+		Entries and rebuild the GL from them. Without this sync the document keeps showing stale figures
+		that no longer match the GL entries. Anchoring ``amount_difference`` to the row's summed
+		``stock_value_difference`` keeps the document and the GL consistent by construction.
+		"""
+		difference_amount = 0.0
+
+		for row in self.items:
+			stock_value_difference = flt(get_row_stock_value_difference(self.doctype, self.name, row.name))
+
+			amount = flt(flt(row.qty) * flt(row.valuation_rate), row.precision("amount"))
+			amount_difference = flt(stock_value_difference, row.precision("amount_difference"))
+			current_amount = flt(amount - amount_difference, row.precision("current_amount"))
+
+			current_qty = self.get_current_qty_from_ledger(row)
+			current_valuation_rate = (
+				flt(current_amount / current_qty, row.precision("current_valuation_rate"))
+				if current_qty
+				else 0.0
+			)
+
+			row.db_set(
+				{
+					"amount": amount,
+					"current_qty": current_qty,
+					"current_valuation_rate": current_valuation_rate,
+					"current_amount": current_amount,
+					"quantity_difference": flt(row.qty) - current_qty,
+					"amount_difference": amount_difference,
+				},
+				update_modified=False,
+			)
+
+			difference_amount += amount_difference
+
+		self.db_set(
+			"difference_amount",
+			flt(difference_amount, self.precision("difference_amount")),
+			update_modified=False,
+		)
+
+	def get_current_qty_from_ledger(self, row: StockReconciliationItem):
+		"""Current (pre-reconciliation) qty for a row, recomputed from the ledger after reposting.
+
+		Serial/batch rows cannot have backdated qty changes inserted before a future reconciliation
+		(blocked by ``check_future_entries_exists``), so their current qty is frozen and read straight
+		from the current bundle. Non-serial rows can float, so read the ledger balance just before the
+		reconciliation, excluding the reconciliation's own entries.
+		"""
+		if row.current_serial_and_batch_bundle:
+			total_qty = frappe.db.get_value(
+				"Serial and Batch Bundle", row.current_serial_and_batch_bundle, "total_qty"
+			)
+			return abs(flt(total_qty, row.precision("current_qty")))
+
+		from erpnext.stock.stock_ledger import get_previous_sle_of_current_voucher
+
+		previous_sle = get_previous_sle_of_current_voucher(
+			{
+				"item_code": row.item_code,
+				"warehouse": row.warehouse,
+				"posting_date": self.posting_date,
+				"posting_time": self.posting_time,
+				"voucher_no": self.name,
+			},
+			operator="<=",
+			exclude_current_voucher=True,
+		)
+
+		return flt(previous_sle.get("qty_after_transaction"), row.precision("current_qty"))
+
 	def submit(self):
 		if len(self.items) > 100:
 			msgprint(
@@ -1224,6 +1300,66 @@ def get_itemwise_batch(warehouse, posting_date, company, item_code=None):
 
 
 @frappe.whitelist()
+def get_row_stock_value_difference(voucher_type: str, voucher_no: str, voucher_detail_no: str):
+	"""Net stock value change posted to the GL by a reconciliation row (sum of its SLEs)."""
+	sle = frappe.qb.DocType("Stock Ledger Entry")
+	result = (
+		frappe.qb.from_(sle)
+		.select(Sum(sle.stock_value_difference))
+		.where(
+			(sle.voucher_type == voucher_type)
+			& (sle.voucher_no == voucher_no)
+			& (sle.voucher_detail_no == voucher_detail_no)
+			& (sle.is_cancelled == 0)
+		)
+	).run()
+
+	return flt(result[0][0]) if result and result[0][0] else 0.0
+
+
+def update_stock_reconciliation_difference_after_repost(items_to_be_repost: list | None):
+	"""Sync every reconciliation touched by a repost so its Difference Amount matches the GL entries.
+
+	Called once at the end of reposting. Recomputing for a reconciliation whose figures did not
+	actually change is idempotent, so the (over-approximated) item/warehouse match is safe.
+	"""
+	if not items_to_be_repost:
+		return
+
+	items = list({d.get("item_code") for d in items_to_be_repost if d.get("item_code")})
+	warehouses = list({d.get("warehouse") for d in items_to_be_repost if d.get("warehouse")})
+
+	if not items or not warehouses:
+		return
+
+	reco_names = frappe.get_all(
+		"Stock Ledger Entry",
+		filters={
+			"voucher_type": "Stock Reconciliation",
+			"is_cancelled": 0,
+			"item_code": ("in", items),
+			"warehouse": ("in", warehouses),
+		},
+		distinct=True,
+		pluck="voucher_no",
+	)
+
+	for name in set(reco_names):
+		if frappe.db.get_value("Stock Reconciliation", name, "docstatus") != 1:
+			continue
+
+		try:
+			frappe.get_doc("Stock Reconciliation", name).recalculate_difference_amount_from_ledger()
+		except Exception:
+			# Stock and GL are already correct; this only refreshes the displayed figures, so a
+			# failure here must not fail the repost.
+			frappe.log_error(
+				title="Failed to sync Stock Reconciliation difference amount after repost",
+				reference_doctype="Stock Reconciliation",
+				reference_name=name,
+			)
+
+
 def get_stock_balance_for(
 	item_code: str,
 	warehouse: str,
